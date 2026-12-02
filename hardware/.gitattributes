@@ -1,0 +1,2 @@
+*.step -diff -whitespace
+*.csv text eol=lf

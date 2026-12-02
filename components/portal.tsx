@@ -3,13 +3,14 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity, Antenna, ArrowLeft, Bluetooth, Check, CheckCheck, ChevronRight, CircleAlert,
-  Cpu, Fingerprint, Globe2, LockKeyhole, Menu, MessageSquare, Plus, RadioTower, RefreshCw,
+  Cpu, Fingerprint, Globe2, LockKeyhole, Menu, MessageSquare, Monitor, Plus, RadioTower, RefreshCw,
   Search, Send, Settings2, Signal, Unplug, UserRound, UsersRound, X,
 } from "lucide-react";
 import schema from "../shared/settings.json";
 import { Bridge } from "../lib/bridge";
 import { applyDemo, sample } from "../lib/demo";
-import { BROADCAST, MAX_MESSAGE, bytes, chatOf, initials, normalizeMac, type Command, type Contact, type Nearby, type State } from "../lib/model";
+import { BROADCAST, MAX_MESSAGE, bytes, chatOf, controlNames, initials, normalizeMac, type Command, type Contact, type Nearby, type State } from "../lib/model";
+import { SettingPanel } from "./settings-panel";
 
 const navigation = [
   ["Messages", MessageSquare], ["Broadcast", RadioTower], ["Contacts", UsersRound],
@@ -24,7 +25,6 @@ const description: Record<Page, string> = {
   "Radio status": "Inspect the two radio links on your handheld.",
   Settings: "Manage radio, messaging, pairing and handset preferences.",
 };
-const groups = [...new Set(schema.map((s) => s.group))];
 const policies = schema.find((s) => s.key === "policy")!.choices!;
 
 function Avatar({ name, mac, size = "" }: { name: string; mac: string; size?: string }) {
@@ -43,62 +43,6 @@ function Dialog({ title, close, children }: { title: string; close: () => void; 
   </dialog>;
 }
 
-function SettingPanel({ state, active, save }: { state: State; active: boolean; save: (values: Record<string, number>) => Promise<boolean> }) {
-  const [group, setGroup] = useState(groups[0]);
-  const [search, setSearch] = useState("");
-  const [values, setValues] = useState<Record<string, number>>({});
-  const [saving, setSaving] = useState(false);
-  const visible = schema.filter((item) => search ? `${item.group} ${item.label}`.toLowerCase().includes(search.toLowerCase()) : item.group === group);
-  const count = Object.keys(values).length;
-  const valid = Object.entries(values).every(([key, value]) => {
-    const item = schema.find((entry) => entry.key === key)!;
-    return Number.isInteger(value) && value >= (item.min ?? 0) && value <= (item.max ?? (item.choices?.length ?? 2) - 1);
-  });
-  function stage(key: string, value: number) {
-    setValues((before) => {
-      const next = { ...before };
-      if (value === state.settings[key]) delete next[key];
-      else next[key] = value;
-      return next;
-    });
-  }
-  return <section className="panel settings-panel">
-    <div className="section-heading"><div><h2>Handheld preferences</h2><p>{schema.length} configurable settings</p></div>
-      <label className="search"><Search size={17} /><input placeholder="Find a setting" aria-label="Find a setting" value={search} onChange={(e) => setSearch(e.target.value)} /></label>
-    </div>
-    <div className="tabs" aria-label="Setting categories">
-      {groups.map((title) => <button type="button" className={group === title && !search ? "current" : ""} onClick={() => { setGroup(title); setSearch(""); }} key={title}>{title}</button>)}
-    </div>
-    <form onSubmit={async (event) => {
-      event.preventDefault();
-      if (!valid) return;
-      setSaving(true);
-      if (await save(values)) setValues({});
-      setSaving(false);
-    }}>
-      <div className="setting-list">
-        {visible.map((item) => {
-          const value = values[item.key] ?? state.settings[item.key] ?? item.default;
-          return <label className="setting-row" key={item.key}>
-            <span>{item.label}{item.unit && <small>{item.unit}</small>}</span>
-            {item.choices ? <select value={value} disabled={!active || saving} onChange={(e) => stage(item.key, Number(e.target.value))}>
-              {item.choices.map((name, i) => <option key={name} value={i}>{name}</option>)}
-            </select> : item.toggle ? <input type="checkbox" className="switch" checked={!!value} disabled={!active || saving}
-              onChange={(e) => stage(item.key, Number(e.target.checked))} />
-              : <input className="number" type="number" required min={item.min} max={item.max} value={Number.isNaN(value) ? "" : value} disabled={!active || saving}
-                onChange={(e) => stage(item.key, e.target.valueAsNumber)} />}
-          </label>;
-        })}
-        {!visible.length && <p className="empty">No matching settings.</p>}
-      </div>
-      <footer className="setting-footer"><span>{count ? `${count} unsaved ${count === 1 ? "change" : "changes"}` : "Settings are stored on the handheld."}</span>
-        {count > 0 && <button type="button" className="button secondary" onClick={() => setValues({})} disabled={saving}>Discard</button>}
-        <button type="submit" className="button primary" disabled={!count || !valid || !active || saving}>{saving ? "Saving…" : "Save settings"}</button>
-      </footer>
-    </form>
-  </section>;
-}
-
 export default function Portal() {
   const [page, setPage] = useState<Page>("Messages");
   const [demo, setDemo] = useState(sample);
@@ -109,6 +53,7 @@ export default function Portal() {
   const [mobileThread, setMobileThread] = useState(false);
   const [selected, setSelected] = useState(sample.contacts[0].mac);
   const [query, setQuery] = useState("");
+  const [unreadOnly, setUnreadOnly] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [status, setStatus] = useState<{ text: string; error?: boolean } | null>(null);
   const [working, setWorking] = useState(false);
@@ -131,6 +76,7 @@ export default function Portal() {
   const name = thread === BROADCAST ? "Network broadcast" : profile?.name || thread || "Conversation";
   const draft = drafts[thread] || "";
   const history = state?.messages.filter((m) => chatOf(m) === thread) || [];
+  const draftBytes = bytes(draft.trim());
   const pairing = !!state?.pairSeconds;
   const seconds = Math.max(0, Math.ceil((pairUntil - now) / 1000));
 
@@ -142,7 +88,7 @@ export default function Portal() {
   }, [status]);
   useEffect(() => {
     if (viewer.current) viewer.current.scrollTop = viewer.current.scrollHeight;
-  }, [thread, history.length]);
+  }, [thread, page, mobileThread, history.at(-1)?.id]);
   useEffect(() => {
     if (!pairing) { setPairUntil(0); return; }
     const current = Date.now();
@@ -183,6 +129,8 @@ export default function Portal() {
       revision.current = device.revision;
       setLive(device);
       setDrafts({});
+      setQuery("");
+      setUnreadOnly(false);
       setMobileThread(false);
       setSelected(device.contacts[0]?.mac || device.messages.find((m) => !m.broadcast)?.peer || "");
       setMode("device");
@@ -204,7 +152,7 @@ export default function Portal() {
         const connection = bridge.current;
         if (!connection?.connected) throw new Error("Connect to the handheld first.");
         const result = await connection.request(command);
-        const update = command.op === "state.get" ? result
+        const update = command.op === "state.get" || command.op === "buzzer.test" ? result
           : await connection.request({ op: "state.get", revision: revision.current }).catch(() => null);
         if (update?.state && bridge.current === connection && connection.connected) {
           revision.current = update.state.revision;
@@ -256,9 +204,32 @@ export default function Portal() {
   }
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!thread || !draft.trim() || bytes(draft.trim()) > MAX_MESSAGE) return;
+    if (!thread || !draft.trim() || draftBytes > MAX_MESSAGE) return;
     if (await run({ op: "message.send", mac: thread, body: draft.trim() }, demoMode ? "Demo message sent." : "Message queued on handheld."))
-      setDrafts((prev) => ({ ...prev, [thread]: "" }));
+      setDrafts((prev) => prev[thread] === draft ? { ...prev, [thread]: "" } : prev);
+  }
+
+  async function testBuzzer() {
+    if (!demoMode) return run({ op: "buzzer.test" }, "Test tone sent to the handheld.");
+    try {
+      const audio = new AudioContext();
+      await audio.resume();
+      const tone = audio.createOscillator();
+      const gain = audio.createGain();
+      tone.type = "sine";
+      tone.frequency.value = demo.settings.buzzerType ? demo.settings.buzzerFreq : 850;
+      gain.gain.setValueAtTime(0.12, audio.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.002, audio.currentTime + 0.19);
+      tone.connect(gain).connect(audio.destination);
+      tone.onended = () => { void audio.close(); };
+      tone.start();
+      tone.stop(audio.currentTime + 0.2);
+      setStatus({ text: "Demo tone played." });
+      return true;
+    } catch {
+      setStatus({ error: true, text: "This browser could not play a tone." });
+      return false;
+    }
   }
 
   const chatMap = new Map<string, { mac: string; title: string; preview: string; unread: number }>();
@@ -272,7 +243,8 @@ export default function Portal() {
     }
     for (const c of state.contacts) if (!chatMap.has(c.mac)) chatMap.set(c.mac, { mac: c.mac, title: c.name, preview: "Start a conversation", unread: 0 });
   }
-  const chats = [...chatMap.values()].filter((c) => `${c.title} ${c.mac} ${c.preview}`.toLowerCase().includes(query.toLowerCase()));
+  const chats = [...chatMap.values()].filter((c) => (!unreadOnly || c.unread > 0) &&
+    `${c.title} ${c.mac} ${c.preview}`.toLowerCase().includes(query.trim().toLowerCase()));
   const unread = state?.messages.filter((m) => m.unread && !m.broadcast).length || 0;
   const connectedText = link === "ready" ? "Connected" : demoMode ? "Demo workspace" : "Disconnected";
   const policy = policies[state?.settings.policy ?? 0];
@@ -291,12 +263,13 @@ export default function Portal() {
           <div><span>ESP-NOW</span><span className={state?.radios.esp ? "ready" : ""}>{state?.radios.esp ? "Ready" : "Offline"}</span></div>
           <div><span>nRF24</span><span className={state?.radios.nrf ? "ready" : ""}>{state?.radios.nrf ? "Ready" : "Offline"}</span></div>
         </div>
-        <div className="sidebar-device"><Cpu size={19} /><span>OpenChat ESP32</span><small>v1</small></div>
+        <div className="sidebar-device"><Cpu size={19} /><span>{demoMode ? "Demo handheld" : state?.name || "OpenChat ESP32"}
+          {state?.hardware && <small>{controlNames[state.hardware.controls]}</small>}</span></div>
       </div>
     </aside>
     <div className="workspace">
       <header className="topbar">
-        <div className="top-left"><button type="button" className="icon-button mobile-menu" onClick={() => setSideOpen(!sideOpen)} aria-label="Open navigation"><Menu size={22} /></button>
+        <div className="top-left"><button type="button" className="icon-button mobile-menu" onClick={() => setSideOpen(!sideOpen)} aria-label="Open navigation" aria-expanded={sideOpen}><Menu size={22} /></button>
           <span>Workspace</span><ChevronRight size={15} /><strong>{page}</strong>
         </div>
         <div className="top-actions"><span className={`connection ${link === "ready" ? "linked" : ""}`}><i />{connectedText}</span>
@@ -316,8 +289,8 @@ export default function Portal() {
           {page === "Pair devices" && <button className="button primary" type="button" disabled={!active || working || !state?.keyReady} onClick={() => void run({ op: pairing ? "pair.stop" : "pair.start" })}><Fingerprint size={18} />{pairing ? "Stop pairing" : "Start pairing"}</button>}
           {page === "Radio status" && <button className="button secondary" type="button" disabled={!active || working} onClick={() => void run({ op: "state.get" }, "Radio status refreshed.")}><RefreshCw size={17} />Refresh</button>}
         </div>
-        {demoMode ? <div className="banner"><span className="banner-icon"><Bluetooth size={17} /></span>
-          <div><strong>Demo mode</strong><span> Connect your handheld for live messaging. On its OLED, open Phone bridge and press OK.</span></div>
+        {demoMode ? <div className="banner demo-banner"><span className="banner-icon"><Bluetooth size={18} /></span>
+          <div><strong>Demo mode</strong><span> On your handheld, open Phone bridge, then select Connect device here.</span></div>
         </div> : link === "lost" ? <div className="banner"><CircleAlert size={18} /><div><strong>Handheld offline.</strong> Reconnect to resume live messaging.</div>
           <button className="button secondary compact" type="button" onClick={() => { setMode("demo"); setDrafts({}); setSelected(demo.contacts[0]?.mac || ""); setStatus(null); }}>Open demo</button>
         </div> : !state?.keyReady && <div className="banner"><LockKeyhole size={18} /><strong>Set the shared group key over USB to enable messaging.</strong></div>}
@@ -329,12 +302,16 @@ export default function Portal() {
           {page === "Messages" && <div className="conversations">
             <div className="conversations-title"><h2>Conversations</h2><span>{chatMap.size}</span></div>
             <label className="search"><Search size={17} /><input aria-label="Search conversations" placeholder="Search conversations" value={query} onChange={(e) => setQuery(e.target.value)} /></label>
+            <div className="chat-filters" aria-label="Conversation filters">
+              <button type="button" aria-pressed={!unreadOnly} onClick={() => setUnreadOnly(false)}>All</button>
+              <button type="button" aria-pressed={unreadOnly} onClick={() => setUnreadOnly(true)}>Unread{unread > 0 && <span>{unread}</span>}</button>
+            </div>
             <div className="people">{chats.map((chat) => <button type="button" className={`person ${chat.mac === selected ? "selected" : ""}`} aria-pressed={chat.mac === selected}
               key={chat.mac} onClick={() => openChat(chat.mac)}>
               <Avatar name={chat.title} mac={chat.mac} /><span className="person-copy"><strong>{chat.title}</strong><small>{chat.preview}</small></span>
               {chat.unread > 0 && <span className="unread">{chat.unread}</span>}
             </button>)}
-              {!chats.length && <p className="empty">{query ? "No matches." : "Add a contact to start chatting."}</p>}
+              {!chats.length && <p className="empty">{query.trim() ? "No matches." : unreadOnly ? "You’re all caught up." : "Add a contact to start chatting."}</p>}
             </div>
           </div>}
           <div className="thread">
@@ -362,9 +339,9 @@ export default function Portal() {
                   <textarea rows={1} aria-label={thread === BROADCAST ? "Broadcast message" : "Message"} value={draft} placeholder={thread === BROADCAST ? "Write a broadcast…" : "Write a message…"}
                     disabled={!active || !state?.keyReady} onChange={(e) => setDrafts((prev) => ({ ...prev, [thread]: e.target.value }))}
                     onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form?.requestSubmit(); } }} />
-                  <button className="button primary send" type="submit" disabled={!active || working || !state?.keyReady || !draft.trim() || bytes(draft.trim()) > MAX_MESSAGE}><Send size={17} />{thread === BROADCAST ? "Broadcast" : "Send"}</button>
+                  <button className="button primary send" type="submit" disabled={!active || working || !state?.keyReady || !draft.trim() || draftBytes > MAX_MESSAGE}><Send size={17} />{thread === BROADCAST ? "Broadcast" : "Send"}</button>
                 </div>
-                <div className="compose-meta"><span><Antenna size={15} />{policy}</span><span className={bytes(draft.trim()) > MAX_MESSAGE ? "danger" : ""}>{bytes(draft.trim())} / {MAX_MESSAGE} bytes</span></div>
+                <div className="compose-meta"><span><Antenna size={15} />{policy}</span><span className="compose-hint">Enter to send · Shift+Enter for a new line</span><span className={draftBytes > MAX_MESSAGE ? "danger" : ""}>{draftBytes} / {MAX_MESSAGE} bytes</span></div>
               </form>
             </> : <div className="blank-thread"><MessageSquare size={28} /><h2>Select a conversation</h2><p>Choose a contact to write a message.</p></div>}
           </div>
@@ -396,8 +373,14 @@ export default function Portal() {
             <h2>{label}</h2><p>Channel {channel}</p><dl><div><dt>Transmissions</dt><dd>{sent}</dd></div><div><dt>Errors</dt><dd>{failed}</dd></div></dl>
           </section>)}
           <section className="panel radio-card wide"><div><h2>Transport policy</h2><p>{policy}</p></div><button type="button" className="button secondary" onClick={() => changePage("Settings")}><Settings2 size={17} />Radio settings</button></section>
+          {state.hardware && <section className="panel radio-card wide hardware-card">
+            <span className="radio-icon"><Monitor size={22} /></span>
+            <div><h2>Handheld hardware</h2><p>{state.hardware.oled} · {state.hardware.width} × {state.hardware.height} · {controlNames[state.hardware.controls]}</p></div>
+            <span className="tag">{state.settings.buzzerEnabled ? "Buzzer enabled" : "Buzzer muted"}</span>
+          </section>}
         </div>}
-        {page === "Settings" && state && <SettingPanel key={mode} state={state} active={active} save={(values) => run({ op: "settings.patch", values }, "Settings saved.")} />}
+        {page === "Settings" && state && <SettingPanel key={`${mode}:${state.mac}`} state={state} active={active} demo={demoMode} working={working}
+          save={(values) => run({ op: "settings.patch", values }, "Settings saved.")} testBuzzer={testBuzzer} />}
         <footer className="workspace-footer"><span><Globe2 size={15} />Off-grid messenger</span><span>{demoMode ? "Sample data" : state?.mac || "Handheld offline"}</span></footer>
       </main>
     </div>

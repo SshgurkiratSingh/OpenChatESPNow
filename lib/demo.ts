@@ -12,6 +12,7 @@ const item = (id: string, peer: string, body: string, outgoing = false, broadcas
 
 export const sample: State = {
   version: 1, revision: 1, name: "OpenChat Field Unit", mac: "02:51:10:22:01:23", keyReady: true,
+  hardware: { controls: "rotary-gpio", oled: "SH1107", width: 128, height: 128, buzzerPreview: true },
   settings: { ...Object.fromEntries(settings.map((entry) => [entry.key, entry.default])), policy: 3 },
   radios: { esp: true, nrf: true, espSent: 27, nrfSent: 27, espFailed: 0, nrfFailed: 0 },
   pairSeconds: 0, nearby: [], contacts,

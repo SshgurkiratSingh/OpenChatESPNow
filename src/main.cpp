@@ -1,5 +1,7 @@
 #include "Board.h"
 #include "Bridge.h"
+#include "Buzzer.h"
+#include "Encoder.h"
 #include "Node.h"
 
 #include <U8g2lib.h>
@@ -9,45 +11,64 @@
 
 namespace {
 Node node;
-#ifdef OPENCHAT_SH1106
+#if defined(OPENCHAT_SH1107_128X128)
+U8G2_SH1107_SEEED_128X128_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
+#elif defined(OPENCHAT_SH1106)
 U8G2_SH1106_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
 #else
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C display(U8G2_R0, U8X8_PIN_NONE);
 #endif
 const Mac broadcast = {255, 255, 255, 255, 255, 255};
-enum class Page { Home, Chats, Contacts, Broadcast, Pair, Radios, Settings, Bridge, Thread, Compose, EnterMac, EnterName };
+enum class Page { Home, Chats, Contacts, Broadcast, Pair, Radios, Settings, Preferences, Bridge, Thread, Compose, EnterMac, EnterName };
 constexpr const char* Menu[] = {"Chats", "Contacts", "Broadcast", "Pair nearby", "Radio status", "Settings", "Phone bridge"};
 constexpr Page Pages[] = {Page::Chats, Page::Contacts, Page::Broadcast, Page::Pair, Page::Radios, Page::Settings, Page::Bridge};
 Page page = Page::Home;
-Page parent = Page::Home;
+Page threadParent = Page::Chats;
+Page composeParent = Page::Chats;
 unsigned cursor = 0;
-size_t threadOffset = 0, nextThreadOffset = 0;
+std::vector<const char*> settingGroups;
+std::vector<unsigned> visibleSettings;
+unsigned settingGroup = 0;
 Mac recipient{};
 String draft;
 String serialLine;
 bool discardSerial = false;
 bool confirmSend = false;
 bool comparePeer = false;
+String displayedPairCode;
 bool editingSetting = false;
 int staged = 0;
 String notice;
-uint32_t noticeUntil = 0, awakeAt = 0, nextDraw = 0, buzzerUntil = 0, lastReceive = 0;
+uint32_t noticeUntil = 0, awakeAt = 0, nextDraw = 0;
 bool sleeping = false;
 char physicalKey = 0, stableKey = 0, tapped = 0;
 uint32_t changedAt = 0, pressedAt = 0, tappedAt = 0;
 unsigned tapIndex = 0;
 bool held = false, numeric = false;
+constexpr int screenWidth = 128;
+constexpr int screenHeight = board::oledHeight;
+constexpr int footer = screenHeight - 2;
+#ifdef OPENCHAT_ROTARY
+constexpr char selectHint[] = "Turn   Click: select";
+constexpr char backHint[] = "Hold: back";
+#else
+constexpr char selectHint[] = "Up/down   OK: select";
+constexpr char backHint[] = "Left: back";
+#endif
+
+struct ThreadSlice { const Message* message; size_t offset; };
+std::vector<ThreadSlice> threadSlices();
+bool soundSettings() { return settingGroup < settingGroups.size() && !strcmp(settingGroups[settingGroup], "Sound"); }
+unsigned preferenceIndex() { return cursor - unsigned(soundSettings()); }
 
 void show(Page next) {
   page = next;
   cursor = 0;
-  threadOffset = nextThreadOffset = 0;
   tapped = 0;
   comparePeer = editingSetting = confirmSend = false;
 }
 
 void flashNotice(const String& label) { notice = label; noticeUntil = millis() + 2200; }
-void beep(unsigned ms) { digitalWrite(board::buzzer, HIGH); buzzerUntil = millis() + ms; }
 
 std::vector<Mac> chatList() {
   std::vector<Mac> peers;
@@ -59,7 +80,7 @@ std::vector<Mac> chatList() {
 }
 
 void compose(Page returnTo, const Mac& peer) {
-  parent = returnTo;
+  composeParent = returnTo;
   recipient = peer;
   draft = "";
   numeric = false;
@@ -67,7 +88,7 @@ void compose(Page returnTo, const Mac& peer) {
 }
 
 void thread(Page returnTo, const Mac& peer) {
-  parent = returnTo;
+  threadParent = returnTo;
   recipient = peer;
   node.markRead(peer);
   show(Page::Thread);
@@ -95,11 +116,6 @@ void typeKey(char key, bool longPress) {
   if (key == '#' && !longPress) { numeric = !numeric; tapped = 0; return; }
   if (key < '0' || key > '9') return;
   unsigned limit = page == Page::EnterMac ? 12 : page == Page::EnterName ? 30 : MaxText;
-  if (longPress && tapped == key && draft.length()) {
-    draft.setCharAt(draft.length() - 1, key);
-    tapped = 0;
-    return;
-  }
   uint32_t now = millis();
   const char* options = letters(key);
   bool cycle = !numeric && !longPress && tapped == key && now - tappedAt < unsigned(node.get("multiTap")) && draft.length();
@@ -121,27 +137,40 @@ unsigned sizeForPage() {
     case Page::Home: return sizeof(Menu) / sizeof(Menu[0]);
     case Page::Chats: return chatList().size();
     case Page::Contacts: return node.contacts.size() + (node.get("manualMac") ? 1 : 0);
+    case Page::Broadcast: return 2;
     case Page::Pair: return node.nearby.size() + 1;
-    case Page::Settings: return node.schema.size();
-    case Page::Thread: {
-      unsigned count = 0;
-      for (const auto& m : node.messages) if (m.broadcast ? recipient == broadcast : m.peer == recipient) ++count;
-      return count;
-    }
+    case Page::Settings: return settingGroups.size();
+    case Page::Preferences: return visibleSettings.size() + unsigned(soundSettings());
+    case Page::Thread: return threadSlices().size();
     default: return 0;
   }
+}
+
+void openSettings(unsigned group) {
+  if (group >= settingGroups.size()) return;
+  settingGroup = group;
+  visibleSettings.clear();
+  for (unsigned i = 0; i < node.schema.size(); ++i) {
+    auto item = node.schema[i];
+    if (strcmp(item["group"], settingGroups[group])) continue;
+    const char* applies = item["applies"] | "";
+    if (!strcmp(applies, "rotary") && !strcmp(board::controls, "five-way")) continue;
+    if (!strcmp(applies, "rotary-gpio") && strcmp(board::controls, "rotary-gpio")) continue;
+    visibleSettings.push_back(i);
+  }
+  show(Page::Preferences);
 }
 
 void input(char key, bool longPress) {
   if (sleeping) { sleeping = false; display.setPowerSave(0); awakeAt = millis(); return; }
   awakeAt = millis();
-  if (node.get("keyTone") && !longPress) beep(24);
+  if (!longPress) buzzer::play(node, Sound::Key, awakeAt);
   if (longPress && key == 'L') { show(Page::Home); return; }
   if (page == Page::Compose || page == Page::EnterMac || page == Page::EnterName) {
     if (key == 'L' && !longPress) {
       if (confirmSend) confirmSend = false;
       else if (page != Page::Compose) show(Page::Contacts);
-      else show(parent);
+      else show(composeParent);
       return;
     }
     if ((key == 'O' && !longPress) || (key == '#' && longPress && page == Page::Compose)) {
@@ -159,9 +188,13 @@ void input(char key, bool longPress) {
         confirmSend = true;
       } else {
         String id;
-        if (!node.queueMessage(recipient, draft, id)) { flashNotice(node.keyReady() ? "Cannot queue message" : "Set group key via USB"); return; }
+        if (!node.queueMessage(recipient, draft, id)) {
+          buzzer::play(node, Sound::Failed, awakeAt);
+          flashNotice(node.keyReady() ? "Cannot queue message" : "Set group key via USB");
+          return;
+        }
         flashNotice("Message queued");
-        thread(parent == Page::Thread ? Page::Chats : parent, recipient);
+        thread(composeParent == Page::Thread ? threadParent : composeParent, recipient);
       }
       return;
     }
@@ -172,11 +205,12 @@ void input(char key, bool longPress) {
   if (key == 'L') {
     if (editingSetting) editingSetting = false;
     else if (comparePeer) comparePeer = false;
-    else show(page == Page::Thread ? parent : Page::Home);
+    else if (page == Page::Preferences) { show(Page::Settings); cursor = settingGroup; }
+    else show(page == Page::Thread ? threadParent : Page::Home);
     return;
   }
-  if (page == Page::Settings && editingSetting) {
-    auto option = node.schema[cursor].as<JsonObjectConst>();
+  if (page == Page::Preferences && editingSetting) {
+    auto option = node.schema[visibleSettings[preferenceIndex()]].as<JsonObjectConst>();
     auto choices = option["choices"].as<JsonArrayConst>();
     int min = option["min"] | 0, max = option["max"] | 1;
     if (!choices.isNull()) max = choices.size() - 1;
@@ -194,13 +228,12 @@ void input(char key, bool longPress) {
   unsigned size = sizeForPage();
   if (cursor >= size) cursor = 0;
   if ((key == 'U' || key == 'D') && !comparePeer && size) {
-    cursor = key == 'U' ? (cursor + size - 1) % size : (cursor + 1) % size;
-    threadOffset = 0;
+    cursor = wrappedIndex(cursor, size, key == 'U' ? -1 : 1);
     return;
   }
   if (key != 'O' && key != 'R') return;
   switch (page) {
-    case Page::Home: show(Pages[cursor]); break;
+    case Page::Home: if (size) show(Pages[cursor]); break;
     case Page::Chats: if (size) thread(Page::Chats, chatList()[cursor]); break;
     case Page::Contacts:
       if (cursor < node.contacts.size()) {
@@ -209,26 +242,38 @@ void input(char key, bool longPress) {
       } else if (node.get("manualMac")) { numeric = false; draft = ""; show(Page::EnterMac); }
       break;
     case Page::Broadcast:
-      if (key == 'R') thread(Page::Broadcast, broadcast);
+      if (key == 'R' || cursor == 1) thread(Page::Broadcast, broadcast);
       else compose(Page::Broadcast, broadcast);
       break;
     case Page::Thread:
-      if (key == 'R') threadOffset = nextThreadOffset;
+      if (key == 'R') cursor = wrappedIndex(cursor, size, 1);
       else compose(Page::Thread, recipient);
       break;
     case Page::Bridge: bridge::toggle(node); break;
     case Page::Pair:
-      if (cursor == 0) {
+      if (comparePeer) {
+        auto peer = std::find_if(node.nearby.begin(), node.nearby.end(), [](const auto& item) { return item.mac == recipient; });
+        const bool matches = peer != node.nearby.end() && displayedPairCode == node.pairCode(*peer);
+        flashNotice(matches && node.confirmPair(recipient) ? "Confirmed on this unit" : "Peer changed. Try again");
+        comparePeer = false;
+      } else if (cursor == 0) {
         if (node.pairing()) node.stopPair();
         else if (!node.startPair(millis())) flashNotice("Set group key via USB");
-      } else if (comparePeer && cursor <= node.nearby.size()) {
-        flashNotice(node.confirmPair(recipient) ? "Awaiting other device" : "Peer unavailable");
-        comparePeer = false;
-      } else if (cursor <= node.nearby.size()) { recipient = node.nearby[cursor - 1].mac; comparePeer = true; }
+      } else if (cursor <= node.nearby.size()) {
+        recipient = node.nearby[cursor - 1].mac;
+        displayedPairCode = "";
+        comparePeer = true;
+      }
       break;
-    case Page::Settings:
-      staged = node.get(node.schema[cursor]["key"]);
-      editingSetting = true;
+    case Page::Settings: openSettings(cursor); break;
+    case Page::Preferences:
+      if (soundSettings() && cursor == 0) {
+        buzzer::play(node, Sound::Preview, awakeAt);
+        flashNotice(node.get("buzzerEnabled") ? "Playing test tone" : "Buzzer is disabled");
+      } else if (size) {
+        staged = node.get(node.schema[visibleSettings[preferenceIndex()]]["key"]);
+        editingSetting = true;
+      }
       break;
     default: break;
   }
@@ -236,10 +281,14 @@ void input(char key, bool longPress) {
 
 char scan() {
   constexpr char keys[4][3] = {{'1','2','3'}, {'4','5','6'}, {'7','8','9'}, {'*','0','#'}};
-  constexpr char nav[] = {'U','D','L','R','O'};
   char key = 0;
   unsigned count = 0;
+#ifdef OPENCHAT_ROTARY
+  if (encoder::pressed()) { key = 'O'; ++count; }
+#else
+  constexpr char nav[] = {'U','D','L','R','O'};
   for (unsigned i = 0; i < 5; ++i) if (!digitalRead(board::navigation[i])) { key = nav[i]; ++count; }
+#endif
   for (unsigned row = 0; row < 4; ++row) {
     digitalWrite(board::rows[row], LOW);
     delayMicroseconds(8);
@@ -250,6 +299,11 @@ char scan() {
 }
 
 void keypad(uint32_t now) {
+#ifdef OPENCHAT_ROTARY
+  encoder::tick(now);
+  const int turns = encoder::turn(node.get("encoderDetent") ? 4 : 2, node.get("encoderReverse"));
+  for (int i = 0; i < abs(turns); ++i) input(turns < 0 ? 'U' : 'D', false);
+#endif
   char key = scan();
   if (key != physicalKey) { physicalKey = key; changedAt = now; }
   if (key != stableKey && now - changedAt >= unsigned(node.get("debounce"))) {
@@ -258,6 +312,12 @@ void keypad(uint32_t now) {
     pressedAt = now;
     held = false;
   }
+#ifdef OPENCHAT_ROTARY
+  if (stableKey == 'O' && stableKey == physicalKey && !held && now - pressedAt >= unsigned(node.get("encoderHold"))) {
+    held = true;
+    input('L', false);
+  }
+#endif
   if (stableKey && stableKey == physicalKey && !held && now - pressedAt >= unsigned(node.get("longPress"))) {
     bool alternate = stableKey == 'L' || ((page == Page::Compose || page == Page::EnterMac || page == Page::EnterName) &&
                      ((stableKey >= '0' && stableKey <= '9') || (stableKey == '#' && page == Page::Compose)));
@@ -265,8 +325,8 @@ void keypad(uint32_t now) {
   }
 }
 
-void line(int y, String text, int x = 0) {
-  while (text.length() && display.getUTF8Width(text.c_str()) > 128 - x) {
+void line(int y, String text, int x = 0, int width = screenWidth) {
+  while (text.length() && display.getUTF8Width(text.c_str()) > width - x) {
     size_t last = text.length() - 1;
     while (last && (uint8_t(text[last]) & 0xC0) == 0x80) --last;
     text.remove(last);
@@ -274,31 +334,92 @@ void line(int y, String text, int x = 0) {
   display.drawUTF8(x, y, text.c_str());
 }
 
-void heading(const String& title) {
-  display.setFont(u8g2_font_6x10_tf);
-  line(9, title);
-  display.drawHLine(0, 12, 128);
+void bodyFont() {
+  display.setFont(node.get("largeText") ? u8g2_font_7x13_tf : u8g2_font_6x10_tf);
 }
 
-size_t textBlock(String text, size_t at = 0) {
-  text.replace("\n", " ");
-  for (int y = 24; y <= 52 && at < text.length(); y += 10) {
-    size_t end = std::min<size_t>(text.length(), at + 21);
-    while (end > at && end < text.length() && (uint8_t(text[end]) & 0xC0) == 0x80) --end;
-    line(y, text.substring(at, end));
+void heading(const String& title, const String& status = "") {
+  display.setFont(u8g2_font_7x13B_tf);
+  if (status.length()) {
+    int left = screenWidth - display.getUTF8Width(status.c_str()) - 1;
+    line(11, status, left);
+    line(11, title, 0, left - 4);
+  } else line(11, title);
+  display.drawHLine(0, 14, screenWidth);
+  bodyFont();
+}
+
+void hint(const String& text) {
+  display.setFont(u8g2_font_6x10_tf);
+  line(footer, text);
+  bodyFont();
+}
+
+int rowHeight() {
+  return node.get("largeText") || screenHeight == 128 ? 13 : 10;
+}
+
+size_t textBlock(const String& text, size_t at = 0, bool draw = true) {
+  bodyFont();
+  for (int y = 26; y <= footer - 11 && at < text.length(); y += rowHeight()) {
+    size_t end = at, breakAt = at;
+    while (end < text.length() && text[end] != '\n') {
+      size_t next = nextUtf8Offset(text.c_str(), text.length(), end);
+      if (display.getUTF8Width(text.substring(at, next).c_str()) > screenWidth - 4 && end > at) {
+        if (breakAt > at) end = breakAt;
+        break;
+      }
+      if (text[end] == ' ') breakAt = next;
+      end = next;
+    }
+    if (draw) line(y, text.substring(at, end), 2);
     at = end;
+    if (at < text.length() && text[at] == '\n') ++at;
+    while (at < text.length() && text[at] == ' ') ++at;
   }
-  return at < text.length() ? at : 0;
+  return at;
+}
+
+String threadText(const Message& message) {
+  if (message.outgoing) return "Me: " + message.body;
+  if (message.broadcast && node.get("showSender")) return node.nameFor(message.peer) + ": " + message.body;
+  return message.body;
+}
+
+std::vector<ThreadSlice> threadSlices() {
+  std::vector<ThreadSlice> parts;
+  for (auto it = node.messages.rbegin(); it != node.messages.rend(); ++it) {
+    if (it->broadcast ? recipient != broadcast : it->peer != recipient) continue;
+    String text = threadText(*it);
+    size_t offset = 0;
+    do {
+      parts.push_back({&*it, offset});
+      size_t next = textBlock(text, offset, false);
+      if (next <= offset) break;
+      offset = next;
+    } while (offset < text.length());
+  }
+  return parts;
 }
 
 template<typename Row>
-void list(const String& title, unsigned size, Row row, const char* empty) {
-  heading(title);
-  if (!size) { line(29, empty); return; }
+void list(const String& title, unsigned size, Row row, const char* empty, const char* footerText = selectHint) {
   if (cursor >= size) cursor = 0;
-  unsigned offset = (cursor / 4) * 4;
-  for (unsigned i = offset; i < size && i < offset + 4; ++i)
-    line(24 + (i - offset) * 10, (i == cursor ? "> " : "  ") + row(i));
+  heading(title, size ? String(cursor + 1) + "/" + String(size) : "");
+  if (!size) { line(30, empty); hint(backHint); return; }
+  int spacing = rowHeight();
+  unsigned rows = (footer - 11 - 26) / spacing + 1;
+  unsigned offset = cursor / rows * rows;
+  for (unsigned i = offset; i < size && i < offset + rows; ++i) {
+    int y = 26 + (i - offset) * spacing;
+    if (i == cursor) {
+      display.drawRBox(0, y - spacing + 2, screenWidth, spacing, 2);
+      display.setDrawColor(0);
+    }
+    line(y, row(i), 4);
+    display.setDrawColor(1);
+  }
+  hint(footerText);
 }
 
 String settingValue(JsonObjectConst setting, int v) {
@@ -308,16 +429,20 @@ String settingValue(JsonObjectConst setting, int v) {
 }
 
 void render(uint32_t now) {
-  display.setContrast(node.get("contrast"));
-  display.setDisplayRotation(node.get("rotation") ? U8G2_R2 : U8G2_R0);
+  static int contrast = -1, rotation = -1;
+  if (int value = node.get("contrast"); contrast != value) { contrast = value; display.setContrast(value); }
+  int newRotation = node.get("rotation");
+  const bool rotationChanged = rotation != newRotation;
+  if (rotationChanged) { rotation = newRotation; display.setDisplayRotation(rotation ? U8G2_R2 : U8G2_R0); }
   display.clearBuffer();
   int pin = bridge::passkey();
   if (pin >= 0) {
     heading("Bluetooth passkey");
     char code[7];
     snprintf(code, sizeof(code), "%06d", pin % 1000000);
-    line(30, code);
-    line(46, "Enter on your phone");
+    display.setFont(u8g2_font_logisoso20_tn);
+    display.drawStr((screenWidth - display.getStrWidth(code)) / 2, screenHeight / 2 + 10, code);
+    hint("Enter on your phone");
   } else switch (page) {
     case Page::Home: list(node.name, sizeForPage(), [](unsigned i) { return String(Menu[i]); }, ""); break;
     case Page::Chats: {
@@ -331,74 +456,85 @@ void render(uint32_t now) {
       }, "No contacts");
       break;
     case Page::Broadcast:
-      heading("Broadcast");
-      line(27, "OK: new broadcast");
-      line(41, "Right: history");
+      list("Broadcast", 2, [](unsigned i) { return String(i ? "Broadcast history" : "Write broadcast"); }, "");
       break;
     case Page::Radios:
       heading("Radio status");
       line(24, String("ESP-NOW  ") + (node.radio.espReady ? "ready" : "offline"));
       line(34, String("nRF24    ") + (node.radio.nrfReady ? "ready" : "offline"));
       line(44, "Mode: " + String(node.schema[0]["choices"][node.get("policy")].as<const char*>()));
-      line(54, node.keyReady() ? "Group key loaded" : "USB: load group key");
+      hint(node.keyReady() ? backHint : "USB: load group key");
       break;
     case Page::Bridge:
       heading("Phone bridge");
       line(28, bridge::connected() ? "Phone connected" : bridge::discoverable() ? "Ready to connect" : "Bluetooth hidden");
-      line(44, bridge::connected() || bridge::discoverable() ? "OK: close bridge" : "OK: enable bridge");
+      hint(bridge::connected() || bridge::discoverable() ? "Select: close bridge" : "Select: enable bridge");
       break;
     case Page::Pair:
       if (comparePeer) {
         heading("Compare both codes");
         auto peer = std::find_if(node.nearby.begin(), node.nearby.end(), [](const auto& item) { return item.mac == recipient; });
-        if (peer == node.nearby.end()) { comparePeer = false; break; }
-        line(29, node.pairCode(*peer));
-        line(44, "OK only if matched");
-      } else list("Pair nearby", sizeForPage(), [](unsigned i) {
+        if (peer == node.nearby.end()) { comparePeer = false; hint("Peer unavailable"); break; }
+        if (!displayedPairCode.length()) displayedPairCode = node.pairCode(*peer);
+        display.setFont(u8g2_font_logisoso20_tn);
+        display.drawStr((screenWidth - display.getStrWidth(displayedPairCode.c_str())) / 2, screenHeight / 2 + 10, displayedPairCode.c_str());
+        hint("Select if codes match");
+      } else list("Pair nearby", sizeForPage(), [now](unsigned i) {
         if (i) return node.nearby[i - 1].name;
-        return node.pairing() ? String("Stop pairing") : String("Start pairing");
+        return node.pairing() && !deadlineReached(now, node.pairUntil)
+            ? String("Stop (") + String((node.pairUntil - now) / 1000 + 1) + "s)" : String("Start pairing");
       }, "");
       break;
-    case Page::Settings:
+    case Page::Settings: list("Settings", settingGroups.size(), [](unsigned i) { return String(settingGroups[i]); }, ""); break;
+    case Page::Preferences:
       if (editingSetting) {
-        auto item = node.schema[cursor].as<JsonObjectConst>();
-        heading(item["label"].as<const char*>());
-        line(30, settingValue(item, staged));
-        line(47, "Up/down  OK: save");
-      } else list("Settings", sizeForPage(), [](unsigned i) { return String(node.schema[i]["label"].as<const char*>()); }, "");
+        auto item = node.schema[visibleSettings[preferenceIndex()]].as<JsonObjectConst>();
+        heading("Edit setting");
+        textBlock(String(item["label"].as<const char*>()) + "\n" + settingValue(item, staged));
+        hint("Select: save");
+      } else list(settingGroups[settingGroup], sizeForPage(), [](unsigned i) {
+        if (soundSettings() && i == 0) return String("Test buzzer");
+        return String(node.schema[visibleSettings[i - unsigned(soundSettings())]]["label"].as<const char*>());
+      }, "");
       break;
     case Page::Thread: {
-      heading(node.nameFor(recipient));
-      unsigned i = 0;
-      for (auto it = node.messages.rbegin(); it != node.messages.rend(); ++it) {
-        if ((it->broadcast ? recipient == broadcast : it->peer == recipient) && i++ == cursor) {
-          nextThreadOffset = textBlock((it->outgoing ? "Me: " : "") + it->body, threadOffset);
-          line(63, nextThreadOffset ? "Right: more  OK:reply" : String(it->status) + "  OK: reply");
-          break;
-        }
-      }
-      if (!i) line(29, "OK: write message");
-      if (cursor >= i) cursor = 0;
+      const auto parts = threadSlices();
+      if (cursor >= parts.size()) cursor = 0;
+      heading(node.nameFor(recipient), parts.empty() ? "" : String(cursor + 1) + "/" + String(parts.size()));
+      if (parts.empty()) line(30, "No messages yet");
+      else textBlock(threadText(*parts[cursor].message), parts[cursor].offset);
+      hint(parts.empty() ? "Select: write message" : String(parts[cursor].message->status) + " | Select: reply");
       break;
     }
     case Page::Compose:
     case Page::EnterMac:
     case Page::EnterName:
       heading(page == Page::EnterMac ? String("Enter MAC (12 hex)") : page == Page::EnterName ? String("Contact name") : node.nameFor(recipient));
-      if (confirmSend) { line(28, "Send this message?"); line(44, "OK: send  Left: edit"); }
+      if (confirmSend) { line(28, "Send this message?"); hint("Select: send"); }
       else {
-        textBlock(draft.length() > 75 ? draft.substring(draft.length() - 75) : draft);
-        line(63, numeric ? "123  OK: done" : "ABC  OK: done");
+        size_t start = 0, end = textBlock(draft, 0, false);
+        while (end < draft.length()) { start = end; end = textBlock(draft, start, false); }
+        textBlock(draft, start);
+        hint(String(numeric ? "123" : "ABC") + " | " + String(draft.length()) + " | Select: done");
       }
       break;
   }
   if (static_cast<int32_t>(noticeUntil - now) > 0 && pin < 0) {
     display.setDrawColor(0);
-    display.drawBox(0, 54, 128, 10);
+    display.drawBox(0, footer - 8, screenWidth, 10);
     display.setDrawColor(1);
-    line(63, notice);
+    hint(notice);
   }
-  display.sendBuffer();
+  constexpr size_t bufferSize = (screenWidth * screenHeight) / 8;
+  static uint8_t previous[bufferSize];
+  static bool first = true;
+  uint8_t* buffer = display.getBufferPtr();
+  if (node.get("screenInvert")) for (size_t i = 0; i < bufferSize; ++i) buffer[i] ^= 0xff;
+  if (first || rotationChanged || memcmp(buffer, previous, bufferSize) != 0) {
+    first = false;
+    memcpy(previous, buffer, bufferSize);
+    display.sendBuffer();
+  }
 }
 
 void serialInput() {
@@ -432,17 +568,30 @@ void setup() {
   Serial.begin(115200);
   for (auto row : board::rows) { pinMode(row, OUTPUT_OPEN_DRAIN); digitalWrite(row, HIGH); }
   for (auto col : board::columns) pinMode(col, INPUT_PULLUP);
+#ifndef OPENCHAT_ROTARY
   for (auto pin : board::navigation) pinMode(pin, INPUT_PULLUP);
-  pinMode(board::buzzer, OUTPUT);
+#endif
+  buzzer::begin();
   Wire.begin(board::sda, board::scl, 400000);
   display.setI2CAddress(board::oledAddress << 1);
   display.setBusClock(400000);
   display.begin();
   display.enableUTF8Print();
+  display.setFontMode(1);
+#ifdef OPENCHAT_ROTARY
+  encoder::begin();
+  if (!encoder::ready()) flashNotice("Encoder not detected");
+#endif
   node.begin();
   bridge::begin(node.name);
+  for (JsonObjectConst item : node.schema.as<JsonArrayConst>()) {
+    const char* group = item["group"];
+    if (!strcmp(group, "Rotary encoder") && !strcmp(board::controls, "five-way")) continue;
+    if (settingGroups.empty() || strcmp(settingGroups.back(), group)) settingGroups.push_back(group);
+  }
   show(node.get("startPanel") == 1 ? Page::Chats : node.get("startPanel") == 2 ? Page::Contacts : Page::Home);
   awakeAt = millis();
+  buzzer::play(node, Sound::Startup, awakeAt);
   Serial.println("OpenChat ready. Commands: STATUS, KEY <64 hex digits>");
 }
 
@@ -452,19 +601,18 @@ void loop() {
   node.tick(now);
   bridge::tick(node, now);
   keypad(now);
-  if (node.lastReceive != lastReceive) {
-    lastReceive = node.lastReceive;
-    if (node.get("wakeOnMessage")) awakeAt = now;
-    if (node.get(node.lastWasBroadcast ? "broadcastTone" : "messageTone")) beep(85);
+  uint16_t sounds = node.takeSounds();
+  if (node.get("wakeOnMessage") && (sounds & (soundBit(Sound::Direct) | soundBit(Sound::Broadcast)))) awakeAt = millis();
+  for (int i = int(Sound::Preview); i >= int(Sound::Key); --i) {
+    Sound event = static_cast<Sound>(i);
+    if (sounds & soundBit(event)) buzzer::play(node, event, millis());
   }
-  if (buzzerUntil && static_cast<int32_t>(now - buzzerUntil) >= 0) {
-    digitalWrite(board::buzzer, LOW);
-    buzzerUntil = 0;
-  }
+  buzzer::tick(node, millis());
+  now = millis();
   bool idle = bridge::passkey() < 0 && node.get("screenTimeout") && now - awakeAt > unsigned(node.get("screenTimeout")) * 1000;
   if (idle != sleeping) { sleeping = idle; display.setPowerSave(sleeping); }
   if (!sleeping && static_cast<int32_t>(now - nextDraw) >= 0) {
-    nextDraw = now + 75;
+    nextDraw = now + node.get("oledRefresh");
     render(now);
   }
   delay(1);

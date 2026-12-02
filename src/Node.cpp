@@ -1,4 +1,5 @@
 #include "Node.h"
+#include "Board.h"
 #include "OpenChatSettings.h"
 
 #include <algorithm>
@@ -216,6 +217,7 @@ bool Node::queueMessage(const Mac& mac, String body, String& id) {
 }
 
 void Node::setStatus(const String& id, const char* status) {
+  sound(!strcmp(status, "failed") ? Sound::Failed : Sound::Sent);
   for (auto& message : messages) if (message.id == id && message.outgoing) {
     message.status = status;
     storeMessages();
@@ -328,7 +330,7 @@ bool Node::confirmPair(const Mac& mac) {
 void Node::finishPair(const Nearby& peer) {
   if (peer.mac != chosen || peer.challenge != chosenChallenge) return;
   const Contact* current = find(peer.mac);
-  if (!current || !current->paired) saveContact(peer.mac, peer.name, true);
+  if ((!current || !current->paired) && saveContact(peer.mac, peer.name, true)) sound(Sound::Paired);
 }
 
 void Node::announce(uint32_t now) {
@@ -378,8 +380,7 @@ void Node::consume(const Frame& frame, uint32_t now) {
       messages.push_back({id, from, reinterpret_cast<char*>(body), "received", false, broadcast, true});
       if (!storeMessages()) { messages = std::move(old); return; }
       seen[seenHead++ % (sizeof(seen) / sizeof(seen[0]))] = {nonce, now};
-      lastReceive = now;
-      lastWasBroadcast = broadcast;
+      sound(broadcast ? Sound::Broadcast : Sound::Direct);
       ++revision;
     }
     if (!broadcast) control(PacketType::Ack, from, nonce.data(), nonce.size(), frame.link);
@@ -430,6 +431,12 @@ void Node::snapshot(JsonObject result, uint32_t now) {
   result["name"] = name;
   result["mac"] = macText(radio.address.data());
   result["keyReady"] = keyReady();
+  JsonObject hardware = result["hardware"].to<JsonObject>();
+  hardware["controls"] = board::controls;
+  hardware["oled"] = board::oledController;
+  hardware["width"] = 128;
+  hardware["height"] = board::oledHeight;
+  hardware["buzzerPreview"] = true;
   result["settings"] = values.as<JsonObjectConst>();
   JsonObject links = result["radios"].to<JsonObject>();
   links["esp"] = radio.espReady;

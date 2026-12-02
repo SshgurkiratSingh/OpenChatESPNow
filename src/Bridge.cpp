@@ -138,6 +138,9 @@ void respond(Node& node, uint32_t now) {
     ok = true;
   } else if (op == "settings.patch") {
     ok = node.change(input["values"].as<JsonObjectConst>());
+  } else if (op == "buzzer.test" && node.get("buzzerEnabled")) {
+    node.sound(Sound::Preview);
+    ok = true;
   }
   output["ok"] = ok;
   if (!ok) output["error"] = op == "message.send" ? "Check the group key, radio mode, recipient, message length and outbox."

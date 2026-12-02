@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Radio.h"
+#include "ControlLogic.h"
 #include <ArduinoJson.h>
 #include <Preferences.h>
 #include <vector>
@@ -49,10 +50,10 @@ class Node {
   bool provision(const uint8_t* key);
   bool keyReady() const { return haveKey; }
   bool pairing() const { return pairUntil != 0; }
+  void sound(Sound event) { sounds |= soundBit(event); }
+  uint16_t takeSounds() { uint16_t result = sounds; sounds = 0; return result; }
   uint32_t revision = 1;
   uint32_t pairUntil = 0;
-  uint32_t lastReceive = 0;
-  bool lastWasBroadcast = false;
   String name;
   Radio radio;
   JsonDocument schema;
@@ -79,6 +80,7 @@ class Node {
   Preferences flash;
   uint8_t groupKey[32]{};
   bool haveKey = false;
+  uint16_t sounds = 0;
   uint32_t pairingToken = 0;
   uint32_t nextAnnounce = 0;
   Mac chosen{};
